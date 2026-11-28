@@ -5654,6 +5654,161 @@ function doctorAvatarContent(d){
   return `<img src="${d.photo}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:inherit;z-index:1"><span style="position:absolute;bottom:-2px;right:-2px;background:#fff;border:1px solid var(--glass-border);border-radius:50%;width:20px;height:20px;display:grid;place-items:center;font-size:11px;box-shadow:0 1px 3px rgba(0,0,0,.15);z-index:2;line-height:1">${emoji}</span>`;
 }
 
+/* ============================================================
+   ☁️ PHOTOS → SUPABASE STORAGE (bucket public "omnimed-photos")
+   Les photos ne sont plus stockées en base64 dans les tables doctors/clinics :
+   la colonne "photo" ne contient plus qu'une URL publique (quelques dizaines
+   d'octets au lieu de ~9 Ko) → annuaire patient ~10x plus léger (egress).
+   Compatibilité : une ancienne photo base64 reste affichable telle quelle.
+   ============================================================ */
+const PHOTO_BUCKET = 'omnimed-photos';
+
+function _dataURLToBlob(dataURL){
+  const parts = String(dataURL).split(',');
+  const mime = (parts[0].match(/data:([^;]+)/) || [])[1] || 'image/jpeg';
+  const bin = atob(parts[1] || '');
+  const arr = new Uint8Array(bin.length);
+  for(let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+
+/* Envoie un data URL vers le bucket et renvoie l'URL publique.
+   En cas d'échec (hors-ligne, bucket absent, non connecté) → renvoie le data URL
+   d'origine : le comportement historique est conservé. */
+async function uploadPhotoToStorage(dataURL, kind, idHint){
+  try{
+    if(!dataURL || !String(dataURL).startsWith('data:')) return dataURL;   // déjà une URL (ou vide)
+    if(!_authMeta) return dataURL;                                         // écriture réservée aux comptes connectés
+    const blob = _dataURLToBlob(dataURL);
+    const safeId = idHint ? String(idHint).replace(/[^A-Za-z0-9_-]/g, '_') + '-' : '';
+    const path = kind + '/' + safeId + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8) + '.jpg';
+    const { error } = await sb.storage.from(PHOTO_BUCKET).upload(path, blob, {
+      contentType: blob.type || 'image/jpeg',
+      cacheControl: '31536000',
+      upsert: false
+    });
+    if(error){ console.warn('[photos] upload impossible, repli base64 :', error.message || error); return dataURL; }
+    const { data } = sb.storage.from(PHOTO_BUCKET).getPublicUrl(path);
+    return (data && data.publicUrl) ? data.publicUrl : dataURL;
+  }catch(e){
+    console.warn('[photos] erreur upload, repli base64 :', e);
+    return dataURL;
+  }
+}
+
+/* Migration automatique des anciennes photos base64 → Storage.
+   - médecin : sa propre photo ; clinique : son propre logo ; admin : tout l'annuaire. */
+let _photoMigrating = false;
+async function migrateLegacyPhotos(){
+  if(_photoMigrating || !_authMeta) return;
+  const role = _authMeta.role;
+  const isAdm = (role === 'admin' || role === 'subadmin');
+  const isLegacy = p => typeof p === 'string' && p.indexOf('data:image') === 0;
+  const targets = [];
+  if(isAdm){
+    (DB.doctors || []).forEach(d => { if(isLegacy(d.photo)) targets.push({ kind:'doctors', obj:d }); });
+    (DB.clinics || []).forEach(c => { if(isLegacy(c.photo)) targets.push({ kind:'clinics', obj:c }); });
+  }else if(role === 'doctor' && state.doctor){
+    const d = (DB.doctors || []).find(x => String(x.id) === String(state.doctor.id));
+    if(d && isLegacy(d.photo)) targets.push({ kind:'doctors', obj:d });
+  }else if(role === 'clinic' && state.clinic){
+    const c = (DB.clinics || []).find(x => String(x.id) === String(state.clinic.id));
+    if(c && isLegacy(c.photo)) targets.push({ kind:'clinics', obj:c });
+  }
+  if(!targets.length) return;
+  _photoMigrating = true;
+  let changed = 0;
+  try{
+    for(const t of targets){
+      const url = await uploadPhotoToStorage(t.obj.photo, t.kind, t.obj.id);
+      if(url && String(url).indexOf('data:') !== 0){
+        t.obj.photo = url;
+        if(t.kind === 'doctors' && state.doctor && String(state.doctor.id) === String(t.obj.id)) state.doctor.photo = url;
+        if(t.kind === 'clinics' && state.clinic && String(state.clinic.id) === String(t.obj.id)) state.clinic.photo = url;
+        changed++;
+      }
+    }
+    if(changed){
+      console.log('[photos] ' + changed + ' photo(s) migrée(s) vers Storage');
+      saveDB();
+    }
+  }catch(e){
+    console.warn('[photos] migration interrompue :', e);
+  }finally{
+    _photoMigrating = false;
+  }
+}
+
+/* ============================================================
+   🗂️ CACHE LOCAL DE L'ANNUAIRE (visiteurs non connectés = patients)
+   doctors_pub / clinics_pub sont mis en cache dans localStorage pendant
+   DIR_CACHE_TTL ms. Les médecins, cliniques et admins ne l'utilisent JAMAIS
+   (ils chargent toujours des données fraîches).
+   ============================================================ */
+const DIR_CACHE_TTL = 10 * 60 * 1000;      // 10 minutes (ajustable)
+const DIR_CACHE_MAX_CHARS = 1500000;       // au-delà, on ne met pas en cache (quota localStorage)
+function _dirCacheGet(table){
+  try{
+    const raw = localStorage.getItem('omnimed_dir_' + table);
+    if(!raw) return null;
+    const o = JSON.parse(raw);
+    if(!o || !Array.isArray(o.data) || !o.data.length) return null;
+    if(Date.now() - (o.t || 0) > DIR_CACHE_TTL) return null;
+    return o.data;
+  }catch(e){ return null; }
+}
+function _dirCacheSet(table, data){
+  try{
+    if(!Array.isArray(data) || !data.length) return;
+    const str = JSON.stringify({ t: Date.now(), data: data });
+    if(str.length > DIR_CACHE_MAX_CHARS) return;
+    localStorage.setItem('omnimed_dir_' + table, str);
+  }catch(e){ /* quota plein : on ignore */ }
+}
+function _dirCacheClear(){
+  try{ ['doctors','clinics'].forEach(t => localStorage.removeItem('omnimed_dir_' + t)); }catch(e){}
+}
+
+/* ============================================================
+   🗜️ COMPRESSION DES PHOTOS JOINTES (messages, dépenses) — économise le stockage
+   Seules les images JPEG/PNG/WEBP > 300 Ko sont réduites (max 1800 px, JPEG 82 %).
+   PDF et autres fichiers : inchangés. Si le gain est < 10 % ou en cas d'erreur,
+   le fichier d'origine est conservé tel quel.
+   ============================================================ */
+const COMPRESS_MIN_BYTES = 300 * 1024;
+const COMPRESS_MAX_DIM = 1800;
+async function compressImageFile(file){
+  try{
+    if(!file || !/^image\/(jpeg|png|webp)$/i.test(file.type || '') || file.size < COMPRESS_MIN_BYTES) return file;
+    const url = URL.createObjectURL(file);
+    let img;
+    try{
+      img = await new Promise((res, rej) => {
+        const i = new Image();
+        i.onload = () => res(i);
+        i.onerror = () => rej(new Error('image illisible'));
+        i.src = url;
+      });
+    } finally { URL.revokeObjectURL(url); }
+    let w = img.naturalWidth, h = img.naturalHeight;
+    if(!w || !h) return file;
+    const sc = Math.min(1, COMPRESS_MAX_DIM / Math.max(w, h));
+    w = Math.round(w * sc); h = Math.round(h * sc);
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(img, 0, 0, w, h);
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.82));
+    if(!blob || blob.size >= file.size * 0.9) return file;
+    return new File([blob], String(file.name || 'image').replace(/\.[^.\/]+$/, '') + '.jpg', { type: 'image/jpeg', lastModified: Date.now() });
+  }catch(e){
+    console.warn('[compress] image conservée telle quelle :', e);
+    return file;
+  }
+}
+
 /* 📷 Redimensionne et convertit en JPEG data URL (max ~10 Ko) */
 async function resizeImageToDataURL(file, maxSize, quality){
   return new Promise((resolve, reject) => {
@@ -5696,7 +5851,7 @@ async function onDoctorPhotoUpload(input){
   }
   try{
     const dataURL = await resizeImageToDataURL(file, 160, 0.82);
-    window._doctorPhoto = dataURL;
+    window._doctorPhoto = await uploadPhotoToStorage(dataURL, 'doctors');   // ☁️ URL Storage (repli base64 si échec)
     const prev = document.getElementById('fPhotoPreview');
     if(prev) prev.innerHTML = `<img src="${dataURL}" style="width:100%;height:100%;object-fit:cover">`;
     const removeBtn = document.getElementById('fPhotoRemoveBtn');
@@ -5747,7 +5902,7 @@ async function onClinicLogoUpload(input){
   }
   try{
     const dataURL = await resizeImageToDataURL(file, 200, 0.82);
-    window._clinicPhoto = dataURL;
+    window._clinicPhoto = await uploadPhotoToStorage(dataURL, 'clinics');   // ☁️ URL Storage (repli base64 si échec)
     const prev = document.getElementById('cfLogoPreview');
     if(prev) prev.innerHTML = `<img src="${dataURL}" style="width:100%;height:100%;object-fit:cover">`;
     const removeBtn = document.getElementById('cfLogoRemoveBtn');
@@ -6265,7 +6420,7 @@ async function loadDB(){
       sb.from('communes').select('wilaya,name'),
       _isPro ? sb.from('invoice_registry').select('*') : Promise.resolve({ data: [], error: null }),
       _isPro ? sb.from('sub_invoice_registry').select('*') : Promise.resolve({ data: [], error: null }),
-      _isPro ? sb.from('medical_files').select('*') : Promise.resolve({ data: [], error: null }),
+      _isPro ? loadMedicalFilesDelta() : Promise.resolve({ data: [], error: null }),
       _loadDirectory('clinics', 'clinics_pub'),
       sb.from('clinic_services').select('*'),
       sb.from('clinic_prestations').select('*'),
@@ -6298,6 +6453,8 @@ async function loadDB(){
 
     const setR    = unwrapOne(results[0]);
     const docR    = unwrapArr(results[1]);
+    _rawSettingsRow = setR.data || null;
+    _rawDocRows = new Map((docR.data || []).map(r => [String(r.id), r]));
     const apptR   = unwrapArr(results[2]);
     const servR   = unwrapArr(results[3]);
     const notifR  = unwrapArr(results[4]);
@@ -6309,6 +6466,7 @@ async function loadDB(){
     const subInvR = unwrapArr(results[10]);
     const medR    = unwrapArr(results[11]);
     const clinicR = unwrapArr(results[12]);
+    _rawClinicRows = new Map((clinicR.data || []).map(r => [String(r.id), r]));
     const csR     = unwrapArr(results[13]);
     const cpR     = unwrapArr(results[14]);
     const dclR    = unwrapArr(results[15]);
@@ -6974,11 +7132,17 @@ async function _dirLoad(table, pubView){
   const role = _authMeta ? _authMeta.role : null;
   const isAdm = role === 'admin' || role === 'subadmin';
   const isPro = isAdm || role === 'doctor' || role === 'clinic';
+  /* 🗂️ Visiteur non connecté (patient) : annuaire servi depuis le cache local s'il est récent */
+  if(!isPro){
+    const _cachedDir = _dirCacheGet(table);
+    if(_cachedDir) return { data: _cachedDir, error: null };
+  }
   if(isAdm){
     const full = await sb.from(table).select('*').order('name');
     if(!full.error) return full;
   }
   const pub = await sb.from(pubView).select('*').order('name');
+  if(!isPro && !pub.error && pub.data) _dirCacheSet(table, pub.data);
   if(!isPro || isAdm) return pub;
   const own = await sb.from(table).select('*');
   if(own.error || !own.data || !own.data.length) return pub;
@@ -7637,6 +7801,136 @@ function relevantKeysForCurrentView(){
   return ['doctors','appointments','services','settings','clinics','clinicServices','clinicPrestations'];
 }
 
+/* ============================================================
+   💓 PRÉSENCE (heartbeat) → table "presence" NON publiée dans realtime
+   Avant : un UPDATE de doctors/clinics toutes les 15 s par utilisateur connecté,
+   diffusé en realtime à tous les abonnés (messages + rechargements).
+   Après : un upsert dans une table à part, sans aucun événement realtime.
+   Repli automatique sur l'ancien mode si la table n'existe pas encore.
+   ============================================================ */
+let _presenceOk = null;    // null = inconnu · true = table présente · false = absente (ancien mode)
+function _isMissingTable(err){
+  if(!err) return false;
+  return err.code === 'PGRST205' || err.code === '42P01' || /could not find the table|does not exist|schema cache/i.test(err.message || '');
+}
+async function _heartbeatRemote(kind, id, now){
+  try{
+    if(_presenceOk !== false){
+      const { error } = await sb.from('presence').upsert({ id: String(id), kind: kind, last_seen: now });
+      if(!error){ _presenceOk = true; return; }
+      if(!_isMissingTable(error)) return;          // erreur passagère : on réessaie au prochain battement
+      _presenceOk = false;                          // table absente → ancien mode
+    }
+    await sb.from(kind === 'clinic' ? 'clinics' : 'doctors').update({ updated_at: now }).eq('id', id);
+  }catch(e){}
+}
+/* Admin : lit la présence (≈ 100 octets par compte) et met à jour le statut « En ligne » */
+async function refreshPresence(){
+  try{
+    if(_presenceOk === false || !_authMeta) return false;
+    if(_authMeta.role !== 'admin' && _authMeta.role !== 'subadmin') return false;
+    const r = await sb.from('presence').select('id,kind,last_seen');
+    if(r.error){ if(_isMissingTable(r.error)) _presenceOk = false; return false; }
+    _presenceOk = true;
+    let changed = false;
+    (r.data || []).forEach(pr => {
+      const list = (pr.kind === 'clinic') ? DB.clinics : DB.doctors;
+      const row = (list || []).find(x => String(x.id) === String(pr.id));
+      if(!row || !pr.last_seen) return;
+      const cur = row.updatedAt ? new Date(row.updatedAt).getTime() : 0;
+      if(new Date(pr.last_seen).getTime() > cur){ row.updatedAt = pr.last_seen; changed = true; }
+    });
+    return changed;
+  }catch(e){ return false; }
+}
+
+/* ============================================================
+   🗄️ DOSSIERS MÉDICAUX — CHARGEMENT DIFFÉRENTIEL (medical_files)
+   Avant : select('*') de TOUS les dossiers à chaque chargement (croît chaque mois).
+   Après : cache local (IndexedDB) + seulement les dossiers modifiés depuis la dernière
+   synchronisation (fenêtre de sécurité 24 h) + liste légère des identifiants (détecte les
+   suppressions). Rechargement complet forcé tous les 7 jours et au moindre doute.
+   Le cache est effacé à la déconnexion.
+   ============================================================ */
+const MF_DELTA_SYNC = true;                          // false = ancien comportement (select * complet)
+const MF_CACHE_PREFIX = 'mf_cache_v1_';
+const MF_OVERLAP_MS = 24 * 3600 * 1000;
+const MF_FULL_REFRESH_MS = 7 * 24 * 3600 * 1000;
+function _mfCacheKey(){
+  if(!_authMeta) return null;
+  return MF_CACHE_PREFIX + _authMeta.role + '_' + String(_authMeta.entityId || _authMeta.id || '');
+}
+function clearMedicalFilesCache(){
+  try{ const k = _mfCacheKey(); if(k) fileCache.del(k); }catch(e){}
+}
+function _mfMaxUpdated(rows, fallbackISO){
+  let max = fallbackISO ? new Date(fallbackISO).getTime() : 0;
+  (rows || []).forEach(r => { const t = r && r.updated_at ? new Date(r.updated_at).getTime() : 0; if(t > max) max = t; });
+  return max ? new Date(max).toISOString() : null;
+}
+async function loadMedicalFilesDelta(){
+  const full = () => sb.from('medical_files').select('*');
+  try{
+    const key = _mfCacheKey();
+    if(!MF_DELTA_SYNC || !key) return await full();
+    const cached = await fileCache.get(key);
+    const now = Date.now();
+    const stale = !cached || !Array.isArray(cached.rows) || !cached.syncedAt || (now - (cached.fullAt || 0)) > MF_FULL_REFRESH_MS;
+    if(stale){
+      const r = await full();
+      if(!r.error && Array.isArray(r.data)){
+        await fileCache.set(key, { rows: r.data, syncedAt: _mfMaxUpdated(r.data) || new Date().toISOString(), fullAt: now });
+      }
+      return r;
+    }
+    const since = new Date(new Date(cached.syncedAt).getTime() - MF_OVERLAP_MS).toISOString();
+    const [idsR, chR] = await Promise.all([
+      sb.from('medical_files').select('id'),
+      sb.from('medical_files').select('*').gt('updated_at', since)
+    ]);
+    if(idsR.error || chR.error || !Array.isArray(idsR.data) || !Array.isArray(chR.data)) return await full();
+    const map = new Map(cached.rows.map(r => [String(r.id), r]));
+    chR.data.forEach(r => map.set(String(r.id), r));
+    const live = new Set(idsR.data.map(r => String(r.id)));
+    const missing = [];
+    live.forEach(id => { if(!map.has(id)) missing.push(id); });
+    for(let i = 0; i < missing.length; i += 100){
+      const m = await sb.from('medical_files').select('*').in('id', missing.slice(i, i + 100));
+      if(m.error) return await full();
+      (m.data || []).forEach(r => map.set(String(r.id), r));
+    }
+    const rows = [];
+    map.forEach((r, id) => { if(live.has(id)) rows.push(r); });
+    await fileCache.set(key, { rows: rows, syncedAt: _mfMaxUpdated(chR.data, cached.syncedAt), fullAt: cached.fullAt });
+    return { data: rows, error: null };
+  }catch(e){
+    console.warn('[medical_files] chargement différentiel impossible, chargement complet :', e);
+    return await full();
+  }
+}
+
+/* ⚡ Données brutes du dernier chargement (sert à reconnaître un simple "heartbeat") */
+let _rawDocRows = new Map();
+let _rawClinicRows = new Map();
+let _rawSettingsRow = null;
+const _RT_TS = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}/;
+function _rtSame(a, b){
+  const na = (typeof a === 'string' && _RT_TS.test(a)) ? a.slice(0,10) + 'T' + a.slice(11,19) : a;
+  const nb = (typeof b === 'string' && _RT_TS.test(b)) ? b.slice(0,10) + 'T' + b.slice(11,19) : b;
+  return JSON.stringify(na === undefined ? null : na) === JSON.stringify(nb === undefined ? null : nb);
+}
+/* true UNIQUEMENT si toutes les colonnes présentes dans l'événement sont identiques à la ligne déjà chargée
+   (hors colonnes ignorées). Au moindre doute → false → rechargement complet, comme avant. */
+function isBenignRealtimeUpdate(newRec, rawRow, ignoreKeys){
+  if(!newRec || !rawRow) return false;
+  for(const k of Object.keys(newRec)){
+    if(ignoreKeys.indexOf(k) !== -1) continue;
+    if(!(k in rawRow)) return false;
+    if(!_rtSame(newRec[k], rawRow[k])) return false;
+  }
+  return true;
+}
+
 let _realtimeChannel = null;
 let _realtimeDebounce = null;
 let _realtimeStatusStableTimer = null;
@@ -7937,6 +8231,33 @@ function subscribeRealtime(){
                    fastOK = true;
                 }
              }
+          }
+        }
+
+        /* ⚡ Heartbeat médecin/clinique (updated_at seul) et compteur de visites (settings.visits) :
+           aucune donnée utile n'a changé → on applique le changement en local, sans loadDB() complet */
+        if(!fastOK && payload && payload.table && payload.eventType === 'UPDATE' && payload.new){
+          const _t2 = payload.table;
+          if(_t2 === 'doctors' || _t2 === 'clinics'){
+            const _rawMap = (_t2 === 'doctors') ? _rawDocRows : _rawClinicRows;
+            const _raw = _rawMap.get(String(payload.new.id));
+            if(isBenignRealtimeUpdate(payload.new, _raw, ['updated_at'])){
+              const _list = (_t2 === 'doctors') ? DB.doctors : DB.clinics;
+              const _me = (_t2 === 'doctors') ? state.doctor : state.clinic;
+              const _row = _list.find(x => String(x.id) === String(payload.new.id));
+              if(_row){
+                if(!(_me && String(_me.id) === String(payload.new.id)) && payload.new.updated_at) _row.updatedAt = payload.new.updated_at;
+                Object.assign(_raw, payload.new);
+                fastOK = true;
+              }
+            }
+          } else if(_t2 === 'settings'){
+            if(payload.new.visits && typeof payload.new.visits === 'object' &&
+               isBenignRealtimeUpdate(payload.new, _rawSettingsRow, ['updated_at','visits'])){
+              DB.visits = payload.new.visits;
+              Object.assign(_rawSettingsRow, payload.new);
+              fastOK = true;
+            }
           }
         }
 
@@ -9205,12 +9526,14 @@ function onComposeFiles(input){
       toast(t('file_too_large') + ' : ' + f.name, 'error');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = e => {
-      state.composeData.files.push({name:f.name, type:f.type, size:f.size, data: e.target.result});
-      render();
-    };
-    reader.readAsArrayBuffer(f);
+    compressImageFile(f).then(cf => {          // 🗜️ réduit les grosses photos (sinon fichier inchangé)
+      const reader = new FileReader();
+      reader.onload = e => {
+        state.composeData.files.push({name:cf.name, type:cf.type, size:cf.size, data: e.target.result});
+        render();
+      };
+      reader.readAsArrayBuffer(cf);
+    });
   });
   input.value = '';
 }
@@ -10667,6 +10990,7 @@ async function doAccountLogin(){
 }
 
 async function _authRelease(){
+  clearMedicalFilesCache();
   _authMeta = null;
   try{ await sb.auth.signOut({ scope:'local' }); }catch(e){}
 }
@@ -10683,6 +11007,7 @@ async function applyAuthSession(user, fresh){
   _authMeta = meta;
   if(fresh){
     try{ await loadDB(); }catch(e){ console.warn('[applyAuthSession] loadDB', e); }
+    setTimeout(() => { migrateLegacyPhotos().catch(()=>{}); }, 4000);   // ☁️ photos base64 → Storage
   }
   const sameId = (a, b) => String(a||'').toLowerCase() === String(b||'').toLowerCase();
 
@@ -10803,6 +11128,7 @@ async function applyAuthSession(user, fresh){
   return true;
 }
 function logoutAccount(){
+  clearMedicalFilesCache();
   _authMeta = null;
   try{ sb.auth.signOut({ scope:'local' }); }catch(e){}
   clearLocalSession();
@@ -11030,6 +11356,7 @@ function adminNav(){
   </div>`;
 }
 function go(view){
+  if(view === 'aavailability'){ refreshPresence().then(ch => { if(ch) render(); }).catch(()=>{}); }
   if(state.doctor && isSubscriptionType(state.doctor) && !isSubscriptionActive(state.doctor)){
     showSubscriptionExpiredModal();
     return;
@@ -30204,16 +30531,21 @@ async function init(){
       const d = DB.doctors.find(x => String(x.id) === String(state.doctor.id));
       if (d) d.updatedAt = now;
       state.doctor.updatedAt = now;
-      try { await sb.from('doctors').update({ updated_at: now }).eq('id', state.doctor.id); } catch(e){}
+      await _heartbeatRemote('doctor', state.doctor.id, now);
     } else if (state.role === 'clinic' && state.clinic) {
       const c = DB.clinics.find(x => String(x.id) === String(state.clinic.id));
       if (c) c.updatedAt = now;
       state.clinic.updatedAt = now;
-      try { await sb.from('clinics').update({ updated_at: now }).eq('id', state.clinic.id); } catch(e){}
+      await _heartbeatRemote('clinic', state.clinic.id, now);
     }
   };
 
   setInterval(window.sendHeartbeat, 15000);
+  /* 💓 Admin : rafraîchit le statut « En ligne » depuis la table presence (vue Disponibilité ouverte) */
+  setInterval(async () => {
+    if(document.visibilityState !== 'visible' || state.view !== 'aavailability') return;
+    try{ if(await refreshPresence()) render(); }catch(e){}
+  }, 15000);
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') window.sendHeartbeat();
@@ -30258,6 +30590,7 @@ async function init(){
   subscribeRealtime();
   setupVisibilityResync();
   startCriticalPolling();
+  setTimeout(() => { migrateLegacyPhotos().catch(()=>{}); }, 4000);   // ☁️ photos base64 → Storage
 
   // 🆕 Snapshot initial pour détecter les changements futurs
   _prevPatientSnap = snapshotPatientStatuses();
@@ -30611,9 +30944,10 @@ const _unitPriceForForm = existing ? (
 }
 
 async function onExpenseFile(input){
-  const file = input.files && input.files[0];
+  let file = input.files && input.files[0];
   if(!file) return;
   if(file.size > 10 * 1024 * 1024){ toast('Fichier trop volumineux (max 10 Mo)','error'); input.value=''; return; }
+  file = await compressImageFile(file);          // 🗜️ réduit les grosses photos (sinon fichier inchangé)
   const reader = new FileReader();
   reader.onload = async (ev) => {
     const key = 'exp_' + uid('F') + '_' + file.name.replace(/[^a-zA-Z0-9._-]/g,'_');
