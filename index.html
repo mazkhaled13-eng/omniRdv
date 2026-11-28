@@ -3179,6 +3179,17 @@ body.dark .clinic-notif-mini.emergency .cnm-name{ color:#fca5a5; }
   body{padding-top:0 !important;padding-bottom:0 !important;padding-left:0 !important;padding-right:0 !important}
   .app{height:100vh !important;height:100dvh !important;border-radius:0 !important;margin:0 !important}
 }
+/* ===== MOBILE / TABLETTE : l'en-tête et les menus défilent avec toute la page (non fixés) ===== */
+@media (max-width: 900px){
+  html{height:auto !important}
+  body{height:auto !important;overflow-x:hidden !important;overflow-y:auto !important}
+  .app{height:auto !important;max-height:none !important;min-height:calc(100vh - 16px) !important;min-height:calc(100dvh - 16px) !important;overflow:visible !important}
+  .app-top{border-top-left-radius:inherit;border-top-right-radius:inherit}
+  .content-wrap{flex:none !important;overflow:visible !important}
+}
+@media (max-width: 640px){
+  .app{min-height:100vh !important;min-height:100dvh !important}
+}
 /* ============================================================
    🔐 ADMIN READ-ONLY MODE
    ============================================================ */
@@ -10785,6 +10796,7 @@ if (state.role === 'clinic' && (!_sessionProof || _sessionProofRole !== 'clinic'
   if(state.role === 'admin' || state.role === 'clinic' || state.role === 'doctor') state.lang = 'fr';
   const oldCW = document.getElementById('content');
   const scrollTop = oldCW ? oldCW.scrollTop : 0;
+  const _pageY = window.pageYOffset || 0;   // mobile : c'est la page entière qui défile
   const activeEl = document.activeElement;
   const activeId = (activeEl && activeEl.id) ? activeEl.id : null;
   let selStart = null, selEnd = null;
@@ -10812,7 +10824,6 @@ if (state.role === 'clinic' && (!_sessionProof || _sessionProofRole !== 'clinic'
   app.innerHTML = `
     <header class="app-top">
       <div class="brand-left">
-        <div class="brand-logo-c"><img class="brand-logo-img" src="Icone.png" alt="OmniMed"></div>
         <div class="brand-titles">
           <div class="brand-name-c">OmniMed</div>
           <div class="brand-tag-c">${esc(t('brand_sub'))}</div>
@@ -10859,6 +10870,7 @@ if (state.role === 'clinic' && (!_sessionProof || _sessionProofRole !== 'clinic'
   }
   const newCW = document.getElementById('content');
   if(newCW && scrollTop > 0){ newCW.scrollTop = scrollTop; }
+  if(_pageY > 0 && (window.pageYOffset || 0) !== _pageY){ window.scrollTo(0, _pageY); }
   if(activeId){
     const el = document.getElementById(activeId);
     if(el){
@@ -11796,6 +11808,7 @@ function openClinicPublic(clinicId){
   state.view = 'clinicProfile';
   const cw = document.getElementById('content');
   if(cw) cw.scrollTop = 0;
+  window.scrollTo(0, 0);
   render();
 }
 function viewClinicPublic(){
@@ -12492,6 +12505,7 @@ function openDoctorProfile(id){
   }
   const cw = document.getElementById('content');
   if(cw) cw.scrollTop = 0;
+  window.scrollTo(0, 0);
   const todayWork = isWorkDay(d, todayISO());
   const days = (d.workDays||[]);
   const allSlots = generateSlots(d.workStart, d.workEnd, d.duration);
