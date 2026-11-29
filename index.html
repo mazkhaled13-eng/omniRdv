@@ -3778,6 +3778,10 @@ const T = {
     hide_from_view:'Masquer de mon affichage',
     confirm_hide:'Masquer ce rendez-vous de votre affichage ? Il restera dans le système.',
     queue_title:'Position dans la file',
+    queue_now:'C\'est votre tour — présentez-vous',
+    queue_eta_ahead:'Le médecin est en avance : votre passage est avancé de {n} min (prévu à {time})',
+    queue_eta_late:'Le médecin a du retard : votre passage est décalé d\'environ {n} min (prévu à {time})',
+    queue_updated:'Mis à jour à {time}',
     queue_future:'Le rendez-vous est le {date} à {time}',
     queue_today:'Votre rendez-vous est dans {when} à {time}',
     queue_passed:'Votre rendez-vous était aujourd\'hui à {time}',
@@ -4419,6 +4423,10 @@ const T = {
     hide_from_view:'Hide from my view',
     confirm_hide:'Hide this appointment from your view? It remains in the system.',
     queue_title:'Position in queue',
+    queue_now:'It\'s your turn — please come in',
+    queue_eta_ahead:'The doctor is ahead of schedule: your turn is moved up by {n} min (scheduled {time})',
+    queue_eta_late:'The doctor is running late: your turn is delayed by about {n} min (scheduled {time})',
+    queue_updated:'Updated at {time}',
     queue_future:'Appointment is on {date} at {time}',
     queue_today:'Your appointment is in {when} at {time}',
     queue_passed:'Your appointment was today at {time}',
@@ -5004,6 +5012,10 @@ const T = {
     hide_from_view:'إخفاء من عرضي',
     confirm_hide:'إخفاء هذا الموعد من عرضك؟ سيبقى في النظام.',
     queue_title:'الموقع في الطابور',
+    queue_now:'حان دورك — تفضّل بالدخول',
+    queue_eta_ahead:'الطبيب متقدّم عن الجدول: تم تقديم دورك بحوالي {n} دقيقة (الموعد المحدد {time})',
+    queue_eta_late:'الطبيب متأخر: تأخّر دورك بحوالي {n} دقيقة (الموعد المحدد {time})',
+    queue_updated:'آخر تحديث {time}',
     queue_future:'الموعد يوم {date} على الساعة {time}',
     queue_today:'موعدك بعد {when} على الساعة {time}',
     queue_passed:'كان موعدك اليوم على الساعة {time}',
@@ -6289,10 +6301,12 @@ function effectivePrestationLocked(p){
   return false;
 }
 
-function canValidateAppt(a){
+function canValidateAppt(a, opts){
   if(!a || !a.date || !a.time) return false;
   const dt = new Date(a.date + 'T' + a.time + ':00');
-  return dt <= new Date();
+  if(dt <= new Date()) return true;
+  if(opts && opts.strict) return false;               // validation groupée : règle d'origine (heure prévue atteinte)
+  return isApptTurnNow(a);                            // ⏩ décalage automatique : c'est déjà son tour (médecin en avance)
 }
 function validationBlockedMsg(a){
   return t('validation_after')
@@ -8949,6 +8963,7 @@ function slotOverlapsAppt(slotTime, slotDur, appt){
 function hasApptConflict(newDate, newTime, newDur, filterFn, excludeId, includePending){
   const newStart = toMin(newTime);
   const newEnd = newStart + (newDur || 30);
+  const _conflictCtx = {};
   return DB.appointments.some(a => {
     if(excludeId && a.id === excludeId) return false;
     if(!filterFn(a)) return false;
@@ -8957,9 +8972,9 @@ function hasApptConflict(newDate, newTime, newDur, filterFn, excludeId, includeP
     if(!includePending && a.status !== 'confirmed' && a.status !== 'done') return false;
     if(a.date !== newDate) return false;
     if(!a.time) return false;
-    const aStart = toMin(a.time);
-    const aEnd = aStart + appointmentDuration(a);
-    return newStart < aEnd && newEnd > aStart;
+    const _iv = apptBusyInterval(a, _conflictCtx);
+    if(!_iv) return false;
+    return newStart < _iv.end && newEnd > _iv.start;
   });
 }
 function slotsFor(doctorId, dateISO){
@@ -8971,13 +8986,15 @@ function slotsFor(doctorId, dateISO){
   /* 🔗 LIAISON : tous les RDV du médecin (cabinet + clinique + interne) */
   /* 🆕 Seuls les RDV confirmés/terminés bloquent le créneau (les pending ne réservent pas) */
   const busyIntervals = [];
+  const _busyCtx = {};
   DB.appointments.forEach(a => {
     if(String(a.doctorId) !== String(doctorId)) return;
     if(a.date !== dateISO) return;
     if(a.status !== 'confirmed' && a.status !== 'done') return;
     if(!a.time) return;
-    const start = toMin(a.time);
-    busyIntervals.push({ start, end: start + appointmentDuration(a) });
+    const _iv = apptBusyInterval(a, _busyCtx);
+    if(!_iv) return;
+    busyIntervals.push(_iv);
   });
   
   const isToday = dateISO === todayISO();
@@ -9033,13 +9050,15 @@ function slotsForClinic(clinicId, dateISO, durationOverride){
   /* 🔗 LIAISON : tous les RDV de la clinique (avec ou sans médecin) */
   /* 🆕 Seuls les RDV confirmés/terminés bloquent le créneau (les pending ne réservent pas) */
   const busyIntervals = [];
+  const _busyCtx = {};
   DB.appointments.forEach(a => {
     if(String(a.clinicId) !== String(clinicId)) return;
     if(a.date !== dateISO) return;
     if(a.status !== 'confirmed' && a.status !== 'done') return;
     if(!a.time) return;
-    const start = toMin(a.time);
-    busyIntervals.push({ start, end: start + appointmentDuration(a) });
+    const _iv = apptBusyInterval(a, _busyCtx);
+    if(!_iv) return;
+    busyIntervals.push(_iv);
   });
   
   const isToday = dateISO === todayISO();
@@ -9137,13 +9156,15 @@ function slotsForClinicService(serviceId, dateISO){
     .filter(s => !sched.disabledSlots.includes(s));
 
   const busyIntervals = [];
+  const _busyCtx = {};
   DB.appointments.forEach(a => {
     if(String(a.clinicId) !== String(service.clinicId)) return;
     if(a.date !== dateISO) return;
     if(a.status !== 'confirmed' && a.status !== 'done') return;
     if(!a.time) return;
-    const start = toMin(a.time);
-    busyIntervals.push({ start, end: start + appointmentDuration(a) });
+    const _iv = apptBusyInterval(a, _busyCtx);
+    if(!_iv) return;
+    busyIntervals.push(_iv);
   });
 
   const isToday = dateISO === todayISO();
@@ -9197,13 +9218,15 @@ function slotsForDoctorInService(doctorId, serviceId, dateISO){
   /* Busy intervals = TOUS les RDV du médecin (cabinet + clinique + interne) */
   /* 🆕 Seuls les RDV confirmés/terminés bloquent le créneau (les pending ne réservent pas) */
   const busyIntervals = [];
+  const _busyCtx = {};
   DB.appointments.forEach(a => {
     if(String(a.doctorId) !== String(doctorId)) return;
     if(a.date !== dateISO) return;
     if(a.status !== 'confirmed' && a.status !== 'done') return;
     if(!a.time) return;
-    const start = toMin(a.time);
-    busyIntervals.push({ start, end: start + appointmentDuration(a) });
+    const _iv = apptBusyInterval(a, _busyCtx);
+    if(!_iv) return;
+    busyIntervals.push(_iv);
   });
 
   const isToday = dateISO === todayISO();
@@ -10237,7 +10260,7 @@ function bulkValidateAppts(){
   });
   if(!conf.length){ toast(t('bulk_none'),'error'); return; }
   const eligible = conf.filter(id => {
-    const a = DB.appointments.find(x=>x.id===id); return a && canValidateAppt(a);
+    const a = DB.appointments.find(x=>x.id===id); return a && canValidateAppt(a, {strict:true});
   });
   if(!eligible.length){ toast(t('validation_blocked'),'error'); return; }
   const skipped = conf.length - eligible.length;
@@ -10254,8 +10277,9 @@ function doBulkValidate(){
   ids.forEach(id => {
     const a = DB.appointments.find(x=>x.id===id);
     if(a && a.status === 'confirmed'){
-      if(!canValidateAppt(a)){ skipped++; return; }
+      if(!canValidateAppt(a, {strict:true})){ skipped++; return; }
       a.status = 'done';
+      afterApptDone(a);
       const doc = docById(a.doctorId);
       pushNotif('patient','Consultation terminée', `Merci d'avoir consulté ${doc?.name||''}`, null, a.id);
       count++;
@@ -13727,24 +13751,7 @@ function openPatientApptDetail(id){
 
   let heroBlock = '';
   if(a.status === 'confirmed'){
-    const heroCls = q.mode === 'today' ? 'today' : q.mode === 'passed' ? 'passed' : '';
-    const heroIco = q.mode === 'today' ? '⏱️' : q.mode === 'passed' ? '⏰' : '🗓️';
-    heroBlock = `
-      <div class="queue-hero ${heroCls}">
-        <div class="qh-ico">${heroIco}</div>
-        <div class="qh-body">
-          <div class="qh-title">${t('queue_title')}</div>
-          <div class="qh-main">${esc(q.text)}</div>
-          ${(q.mode === 'today' && q.patientsAhead !== undefined) ? `
-            <div class="qh-queue">
-              <div class="qh-queue-ico">👥</div>
-              <div class="qh-queue-num">${q.patientsAhead}</div>
-              <div class="qh-queue-text">${esc(aheadLabel)}</div>
-            </div>
-          ` : ''}
-        </div>
-      </div>
-    `;
+    heroBlock = queueHeroConfirmedHTML(a);
   } else if(a.status === 'pending'){
     heroBlock = `
       <div class="queue-hero pending">
@@ -13858,6 +13865,7 @@ function openPatientApptDetail(id){
   if(canModify) actions = `<button class="pill-btn" onclick="closeModal();patientProtectedAction('${a.id}','modify')">✏️ ${t('modify_appt')}</button>` + actions;
   if(canCancel) actions = `<button class="pill-btn danger" onclick="closeModal();patientProtectedAction('${a.id}','cancel')">✕ ${t('cancel')}</button>` + actions;
   openModal('📄 ' + t('appt_detail'), `${a.id} · ${fmtDateFR(a.date)} ${a.time}`, body, actions);
+  startQueueWatch(a);   // ⏱️ file d'attente actualisée en direct tant que le détail est ouvert
 }
 function patientProtectedAction(apptId, action){
   const a = DB.appointments.find(x=>x.id===apptId);
@@ -13895,7 +13903,255 @@ async function verifyPatientPwd(apptId, action){
     toast(t('wrong_password'),'error');
   }
 }
+/* ============================================================
+   ⏱️ DÉCALAGE AUTOMATIQUE DES RDV — file d'attente dynamique
+   • Chaque RDV validé (consultation terminée) est horodaté (reminders.doneAt).
+   • Si le médecin termine EN AVANCE, tous les patients suivants (enchaînement sans trou)
+     sont avancés d'autant ; s'il a du RETARD, ils sont décalés d'autant.
+   • Un trou dans le planning (pause, créneau annulé) absorbe l'avance/le retard.
+   • Le patient voit en direct, dans le détail de son RDV : heure estimée, temps d'attente,
+     nombre de patients devant lui.
+   • Fin de journée avancée : les créneaux libérés redeviennent réservables.
+   ============================================================ */
+const QUEUE_STALE_GRACE_MIN = 45;       // RDV confirmé jamais validé 45 min après sa fin prévue → ignoré (oubli de validation)
+const QUEUE_OVERRUN_BUFFER_MIN = 5;     // consultation en cours qui dépasse : « encore quelques minutes »
+const QUEUE_WATCH_INTERVAL_MS = 20000;  // actualisation du détail ouvert côté patient
+function _qMin(timeStr){ const p = String(timeStr || '0:0').split(':'); return (parseInt(p[0],10)||0)*60 + (parseInt(p[1],10)||0); }
+function _qMinOfISO(iso, dateISO){
+  const t = new Date(iso); if(isNaN(t.getTime())) return null;
+  return (t.getTime() - new Date(dateISO + 'T00:00:00').getTime()) / 60000;
+}
+function _qNowMin(){ const n = new Date(); return n.getHours()*60 + n.getMinutes() + n.getSeconds()/60; }
+function _qTimeStr(min){
+  const tot = Math.round(min); const h = ((Math.floor(tot/60) % 24) + 24) % 24; const m = ((tot % 60) + 60) % 60;
+  return String(h).padStart(2,'0') + ':' + String(m).padStart(2,'0');
+}
+
+/* rows : [{id,time,status('confirmed'|'done'),dur,doneAt}] d'UN médecin pour UNE date ; nowMin : minutes depuis minuit */
+function computeQueue(rows, dateISO, nowMin){
+  const dur = r => Number(r.dur) || 30;
+  const dones = (rows || []).filter(r => r.status === 'done' && r.doneAt && r.time)
+    .map(r => ({ T:_qMinOfISO(r.doneAt, dateISO), sEnd:_qMin(r.time) + dur(r) }))
+    .filter(x => x.T !== null && x.T >= 0 && x.T <= 1500)
+    .sort((a,b) => a.T - b.T);
+  const last = dones.length ? dones[dones.length - 1] : null;
+  let shift = last ? Math.max(0, last.sEnd - last.T) : 0;       // minutes d'AVANCE sur le planning
+  let cursor = last ? last.T : -Infinity;                        // instant où le médecin est libre
+  let prevEnd = last ? last.sEnd : null;
+  const active = (rows || []).filter(r => r.status === 'confirmed' && r.time)
+    .map(r => ({ r:r, s:_qMin(r.time), d:dur(r) }))
+    .sort((a,b) => (a.s - b.s) || String(a.r.id).localeCompare(String(b.r.id)))
+    .filter(x => nowMin <= x.s + x.d + QUEUE_STALE_GRACE_MIN);
+  const items = {};
+  active.forEach((x, i) => {
+    if(prevEnd !== null) shift = Math.max(0, shift - Math.max(0, x.s - prevEnd));   // un trou absorbe l'avance
+    const start = Math.max(x.s - shift, cursor);
+    let finish = start + x.d;
+    const inProgress = (i === 0) && start <= nowMin;
+    if(inProgress) finish = Math.max(finish, nowMin + QUEUE_OVERRUN_BUFFER_MIN);      // dépassement : encore quelques minutes
+    items[x.r.id] = { start:start, finish:finish, ahead:i, delta:start - x.s, sched:x.s, dur:x.d, inProgress:inProgress };
+    cursor = finish; prevEnd = x.s + x.d;
+  });
+  return { items:items, count:active.length, last:last };
+}
+
+function queueRowsLocal(doctorId, dateISO){
+  return DB.appointments
+    .filter(a => a.doctorId && String(a.doctorId) === String(doctorId) && a.date === dateISO && a.time && (a.status === 'confirmed' || a.status === 'done'))
+    .map(a => ({ id:a.id, time:a.time, status:a.status, dur:appointmentDuration(a), doneAt:(a.reminders && a.reminders.doneAt) || null }));
+}
+
+/* C'est le tour de ce RDV maintenant (premier de la file, médecin en avance) → validation anticipée autorisée */
+function isApptTurnNow(a){
+  try{
+    if(!a || a.status !== 'confirmed' || !a.doctorId || a.date !== todayISO()) return false;
+    const nowMin = _qNowMin();
+    const it = computeQueue(queueRowsLocal(a.doctorId, a.date), a.date, nowMin).items[a.id];
+    return !!it && it.ahead === 0 && it.start <= nowMin + 0.5;
+  }catch(e){ return false; }
+}
+
+/* Plage réellement occupée par un RDV pour le calcul des créneaux libres */
+function apptBusyInterval(a, ctx){
+  const start = toMin(a.time);
+  const end = start + appointmentDuration(a);
+  try{
+    if(!a.doctorId || a.date !== todayISO()) return { start:start, end:end };
+    const nowMin = _qNowMin();
+    if(a.status === 'done') return (start > nowMin) ? null : { start:start, end:end };   // terminé en avance : libère son créneau prévu
+    if(a.status === 'confirmed'){
+      const c = ctx || {};
+      const key = String(a.doctorId);
+      const q = c[key] || (c[key] = computeQueue(queueRowsLocal(a.doctorId, a.date), a.date, nowMin));
+      const it = q.items[a.id];
+      if(it) return { start:Math.round(it.start), end:Math.round(it.finish) };           // plage décalée réelle
+    }
+  }catch(e){}
+  return { start:start, end:end };
+}
+
+function stampApptDone(a){
+  try{
+    if(!a.reminders || typeof a.reminders !== 'object') a.reminders = { h2:false };
+    if(!a.reminders.doneAt) a.reminders.doneAt = nowISO();
+  }catch(e){}
+}
+/* Appelée juste après a.status = 'done' : horodate la fin et prévient le patient suivant si le planning bouge */
+function afterApptDone(a){
+  stampApptDone(a);
+  try{ notifyQueueShift(a); }catch(e){}
+}
+function notifyQueueShift(done){
+  if(!done || !done.doctorId || done.date !== todayISO()) return;
+  const q = computeQueue(queueRowsLocal(done.doctorId, done.date), done.date, _qNowMin());
+  const headId = Object.keys(q.items).find(id => q.items[id].ahead === 0);
+  if(!headId) return;
+  const head = DB.appointments.find(x => x.id === headId); if(!head) return;
+  const it = q.items[headId];
+  const delta = Math.round(it.start - it.sched);
+  if(Math.abs(delta) < 10) return;
+  const prev = (head.reminders && typeof head.reminders.etaNotified === 'number') ? head.reminders.etaNotified : 0;
+  if(Math.abs(delta - prev) < 10) return;
+  if(!head.reminders || typeof head.reminders !== 'object') head.reminders = { h2:false };
+  head.reminders.etaNotified = delta;
+  head.updatedAt = nowISO();
+  const eta = _qTimeStr(Math.max(it.start, _qNowMin()));
+  pushNotif('patient',
+    delta < 0 ? 'Votre rendez-vous est avancé' : 'Retard sur le planning',
+    delta < 0 ? `Le médecin est en avance : passage estimé à ${eta} (au lieu de ${head.time}).`
+              : `Le médecin a du retard : passage estimé à ${eta} (au lieu de ${head.time}).`,
+    null, head.id);
+}
+
+/* ---- Bandeau médecin : décalage du jour + créneaux libérés ---- */
+function doctorQueueBannerHTML(doctorId){
+  try{
+    const today = todayISO();
+    const q = computeQueue(queueRowsLocal(doctorId, today), today, _qNowMin());
+    const ids = Object.keys(q.items);
+    if(!ids.length) return '';
+    const headId = ids.find(id => q.items[id].ahead === 0);
+    const head = DB.appointments.find(x => x.id === headId);
+    const it = q.items[headId];
+    const delta = Math.round(it.start - it.sched);
+    const stateTxt = delta <= -2 ? `⏩ En avance de ${-delta} min` : delta >= 2 ? `⏳ En retard de ${delta} min` : '✅ Dans les temps';
+    const color = delta <= -2 ? '#059669' : delta >= 2 ? '#d97706' : 'var(--accent-primary)';
+    const lastIt = q.items[ids[ids.length - 1]];
+    const doc = docById(doctorId);
+    let freed = '';
+    if(doc && doc.workEnd && doc.workStart && _qMin(doc.workEnd) > _qMin(doc.workStart) && _qMin(doc.workEnd) - lastIt.finish >= 15){
+      freed = `<div style="margin-top:6px;font-size:12.5px">🔓 Fin estimée à <strong>${_qTimeStr(lastIt.finish)}</strong> (horaire prévu ${esc(doc.workEnd)}) : les créneaux de ${_qTimeStr(lastIt.finish)} à ${esc(doc.workEnd)} sont libérés pour de nouveaux rendez-vous.</div>`;
+    }
+    return `<div class="card" style="margin-bottom:12px;border-left:4px solid ${color}">
+      <div style="font-weight:800;color:${color}">⏱️ Décalage automatique — ${stateTxt} <span class="tag accent">${ids.length} en attente</span></div>
+      ${head ? `<div style="margin-top:6px;font-size:13px">Prochain patient : <strong>${esc(head.patientName)}</strong> — passage estimé à <strong>${_qTimeStr(Math.max(it.start, _qNowMin()))}</strong>${head.time !== _qTimeStr(it.start) ? ` (prévu à ${esc(head.time)})` : ''}</div>` : ''}
+      ${freed}
+      <div style="margin-top:6px;font-size:11.5px;opacity:.75">Les patients voient leur heure estimée et leur position en temps réel dans le détail de leur rendez-vous.</div>
+    </div>`;
+  }catch(e){ return ''; }
+}
+
+/* ---- Côté patient : données de la file du médecin (fonction serveur anonymisée) + actualisation en direct ---- */
+let _queueServerRows = {};
+let _queueRpcOk = null;
+let _queueWatchTimer = null;
+function _qKey(a){ return String(a.doctorId) + '|' + a.date; }
+async function fetchQueueFromServer(a){
+  if(_queueRpcOk === false || !a || !a.doctorId || a.date !== todayISO()) return false;
+  try{
+    const last9 = String(a.patientPhone || state.myPhone || '').replace(/[^0-9]/g, '').slice(-9);
+    const { data, error } = await sb.rpc('patient_queue', { p_doctor_id: String(a.doctorId), p_date: a.date, p_phone: last9 });
+    if(error){
+      if(error.code === 'PGRST202' || error.code === '42883' || /could not find the function|does not exist/i.test(error.message || '')) _queueRpcOk = false;
+      return false;
+    }
+    if(!Array.isArray(data)) return false;
+    _queueRpcOk = true;
+    _queueServerRows[_qKey(a)] = { at: Date.now(), rows: data.map((r, i) => ({
+      id: r.mine ? ('mine-' + r.time) : ('srv-' + i),
+      time: r.time, status: r.status, doneAt: r.done_at || null,
+      dur: appointmentDuration({ doctorId:r.doctor_id, prestationId:r.prestation_id, clinicServiceId:r.clinic_service_id, clinicId:r.clinic_id })
+    })) };
+    return true;
+  }catch(e){ return false; }
+}
+function stopQueueWatch(){ if(_queueWatchTimer){ clearInterval(_queueWatchTimer); _queueWatchTimer = null; } }
+function startQueueWatch(a){
+  stopQueueWatch();
+  if(!a || a.status !== 'confirmed' || !a.doctorId || a.date !== todayISO()) return;
+  const id = a.id;
+  const tick = async () => {
+    if(!document.getElementById('qhHero')){ stopQueueWatch(); return; }      // fenêtre fermée
+    if(document.visibilityState !== 'visible') return;
+    const cur = DB.appointments.find(x => x.id === id) || a;
+    await fetchQueueFromServer(cur);
+    refreshQueueHero(id);
+  };
+  tick();
+  _queueWatchTimer = setInterval(tick, QUEUE_WATCH_INTERVAL_MS);
+}
+function refreshQueueHero(id){
+  const el = document.getElementById('qhHero'); if(!el) return;
+  const a = DB.appointments.find(x => x.id === id); if(!a) return;
+  if(a.status !== 'confirmed'){ stopQueueWatch(); return; }
+  el.outerHTML = queueHeroConfirmedHTML(a);
+}
+function queueHeroConfirmedHTML(a){
+  const q = queueInfoFor(a);
+  const aheadLabel = t('queue_patients_ahead').replace('{n}', '').replace(/\s+/g, ' ').trim();
+  const live = (q.mode === 'today' || q.mode === 'now');
+  const heroCls = live ? 'today' : q.mode === 'passed' ? 'passed' : '';
+  const heroIco = live ? '⏱️' : q.mode === 'passed' ? '⏰' : '🗓️';
+  let shiftLine = '';
+  if(q.live && Math.abs(q.deltaMin) >= 2){
+    const txt = (q.deltaMin < 0 ? t('queue_eta_ahead') : t('queue_eta_late')).replace('{n}', Math.abs(q.deltaMin)).replace('{time}', a.time);
+    shiftLine = `<div class="qh-sub" style="font-weight:700;color:${q.deltaMin < 0 ? '#059669' : '#d97706'}">${q.deltaMin < 0 ? '⏩' : '⏳'} ${esc(txt)}</div>`;
+  }
+  const nowD = new Date();
+  const upd = q.live ? `<div class="qh-sub" style="font-size:11.5px;opacity:.75;margin-top:8px">🔄 ${esc(t('queue_updated').replace('{time}', String(nowD.getHours()).padStart(2,'0') + ':' + String(nowD.getMinutes()).padStart(2,'0') + ':' + String(nowD.getSeconds()).padStart(2,'0')))}</div>` : '';
+  return `
+      <div class="queue-hero ${heroCls}" id="qhHero">
+        <div class="qh-ico">${heroIco}</div>
+        <div class="qh-body">
+          <div class="qh-title">${t('queue_title')}</div>
+          <div class="qh-main">${esc(q.text)}</div>
+          ${shiftLine}
+          ${(live && q.patientsAhead !== undefined && q.patientsAhead > 0) ? `
+            <div class="qh-queue">
+              <div class="qh-queue-ico">👥</div>
+              <div class="qh-queue-num">${q.patientsAhead}</div>
+              <div class="qh-queue-text">${esc(aheadLabel)}</div>
+            </div>
+          ` : ''}
+          ${upd}
+        </div>
+      </div>
+    `;
+}
+
 function queueInfoFor(a){
+  try{
+    if(a && a.status === 'confirmed' && a.doctorId && a.date === todayISO() && a.time){
+      const nowMin = _qNowMin();
+      const cache = _queueServerRows[_qKey(a)];
+      const useServer = !!cache && (Date.now() - cache.at) < 5 * 60 * 1000;
+      const rows = useServer ? cache.rows : queueRowsLocal(a.doctorId, a.date);
+      const it = computeQueue(rows, a.date, nowMin).items[useServer ? ('mine-' + a.time) : a.id];
+      if(it){
+        const waitMin = Math.max(0, Math.ceil(it.start - nowMin));
+        const etaStr = _qTimeStr(Math.max(it.start, nowMin));
+        const isNow = it.ahead === 0 && it.start <= nowMin + 0.5;
+        return {
+          mode: isNow ? 'now' : 'today',
+          text: isNow ? t('queue_now') : t('queue_today').replace('{when}', formatDuration(waitMin)).replace('{time}', etaStr),
+          patientsAhead: it.ahead, deltaMin: Math.round(it.start - it.sched), waitMin: waitMin, etaStr: etaStr, live: true
+        };
+      }
+    }
+  }catch(e){ console.warn('[queue]', e); }
+  return queueInfoForLegacy(a);
+}
+function queueInfoForLegacy(a){
   const today = todayISO();
   const now = new Date();
   if(a.date !== today){
@@ -14540,6 +14796,7 @@ function viewDoctorAppts(){
   const sliceIds = slice.map(a=>a.id);
   const fbtn = (v,lbl,cls) => `<button class="filter-btn ${cls} ${f.status===v?'active':''}" onclick="state.filter.status='${v}';state.apptsPage=1;render()">${lbl}</button>`;
   return `
+    ${doctorQueueBannerHTML(doc.id)}
     <div class="card" style="margin-bottom:12px">
       <div class="field" style="margin-bottom:12px">
         <input class="input" id="docApptSearch" placeholder="🔎 ${t('search_appt_ph')}" value="${esc(f.search||'')}" oninput="state.filter.search=this.value;state.apptsPage=1;render()">
@@ -14749,6 +15006,7 @@ function docAction(id, action){
     toast('Rendez-vous annulé','info');
   } else if(action==='done'){
     a.status='done';
+    afterApptDone(a);
     pushNotif('patient','Consultation terminée', `Merci d'avoir consulté ${docName}`, null, a.id);
     toast('Rendez-vous validé - commission comptabilisée','success');
   } else if(action==='absent'){
@@ -26418,6 +26676,7 @@ function clinicMarkPresent(id){
   const a = DB.appointments.find(x => x.id === id);
   if(!a) return;
   a.status = 'done';
+  afterApptDone(a);
   if(a.doctorId) pushNotif('doctor','Consultation terminée', `RDV ${a.id} validé par la clinique`, a.doctorId, a.id);
   pushNotif('patient','Consultation terminée', `Merci d'avoir consulté`, null, a.id);
   clearApptNotifications(a.id);
@@ -26655,6 +26914,7 @@ function doValidateApptWithFees(apptId) {
   a.services = finalServices;
   a.servicesTotal = finalServices.reduce((sum, s) => sum + (Number(s.price) || 0), 0);
   a.status = 'done';
+  afterApptDone(a);
   a.updatedAt = nowISO();
 
   const docName = doc ? doc.name : (clinic ? clinic.name : 'l\'établissement');
