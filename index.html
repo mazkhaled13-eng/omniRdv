@@ -7944,6 +7944,8 @@ function isBenignRealtimeUpdate(newRec, rawRow, ignoreKeys){
 
 let _realtimeChannel = null;
 let _realtimeDebounce = null;
+let _rtPending = [];          // ⚡ événements realtime reçus, en attente de traitement (aucun n'est écrasé)
+let _rtNeedResync = false;     // ⚡ vrai après une coupure realtime → resynchronisation à la reconnexion
 let _realtimeStatusStableTimer = null;
 /* ⚡ Rechargement incrémental d'une seule table — remplace loadDB() (18 tables) par 1 seule requête */
 const INCREMENTAL_TABLES = ['appointments','notifications','emergencies','messages','doctors','clinics','rooms','admissions','expenses','blocks'];
@@ -8138,20 +8140,10 @@ function subscribeRealtime(){
   // ⚡ Le handler reçoit le payload → on sait QUELLE table a changé
   let _realtimeRetryTimer = null;
 
-  const handler = async (payload) => {
-    if(_isApplyingRemote) return;
-
-    // ⚡ On DIFFÈRE (au lieu de sauter) si on est en train de pusher, juste après, ou pendant un verrou critique
-    if(_isPushing || (Date.now() - _lastPushTime) < PUSH_GRACE_MS || Date.now() < _criticalGuardUntil){
-      if(_realtimeRetryTimer) clearTimeout(_realtimeRetryTimer);
-      _realtimeRetryTimer = setTimeout(() => handler(payload), 150);
-      return;
-    }
-
-    const changedTable = payload?.table || null;
-
-    if(_realtimeDebounce) clearTimeout(_realtimeDebounce);
-    _realtimeDebounce = setTimeout(async () => {
+  // ⚡ Traite TOUS les événements reçus (avant : seul le dernier était traité, les autres étaient perdus)
+  const flushPending = async () => {
+      if(!_rtPending.length) return;
+      if(_isApplyingRemote){ _realtimeDebounce = setTimeout(flushPending, 250); return; }
       const ae = document.activeElement;
       // ⚡ On ne diffère QUE pour les vrais champs texte (PAS les selects/checkbox)
       const isEditingText = ae && 
@@ -8159,14 +8151,16 @@ function subscribeRealtime(){
         !ae.readOnly && !ae.disabled &&
         !['checkbox','radio','button','submit','file','reset','color','range'].includes((ae.type||'').toLowerCase());
       if(isEditingText){
-        if(_realtimeDebounce) clearTimeout(_realtimeDebounce);
-        _realtimeDebounce = setTimeout(() => handler(payload), 250);
+        _realtimeDebounce = setTimeout(flushPending, 250);
         return;
       }
 
+      const _batch = _rtPending.splice(0, _rtPending.length);   // ⚡ tout le lot d'événements reçus
       _isApplyingRemote = true;
       try{
         const before = snapshotDB();
+        let needFull = false;
+        for (const payload of _batch) {
 
         // ⚡ OPTIMISATION EGRESS MAJEURE : Télécharger UNIQUEMENT la ligne modifiée
         let fastOK = false;
@@ -8272,8 +8266,11 @@ function subscribeRealtime(){
           }
         }
 
-        // Fallback si la table n'est pas gérée (ex: settings)
-        if(!fastOK){
+        if(!fastOK) needFull = true;
+        }   // fin de la boucle sur les événements du lot
+
+        // Fallback si une table n'est pas gérée (ex: settings, resynchronisation) : UN seul rechargement pour tout le lot
+        if(needFull){
           await loadDB();
         }
 
@@ -8366,8 +8363,27 @@ function subscribeRealtime(){
       } finally {
         _releaseRemoteLock();
       }
-    }, 50); // ⚡ réduit de 250 → 50ms
   };
+
+  const handler = async (payload, _try = 0) => {
+    // ⚡ Événement reçu pendant un autre traitement : on le REPROGRAMME au lieu de le perdre
+    if(_isApplyingRemote && _try < 40){
+      setTimeout(() => handler(payload, _try + 1), 250);
+      return;
+    }
+
+    // ⚡ On DIFFÈRE si on est en train de pusher, juste après, ou pendant un verrou critique
+    //    (chaque événement a son propre minuteur : aucun n'est écrasé)
+    if((_isPushing || (Date.now() - _lastPushTime) < PUSH_GRACE_MS || Date.now() < _criticalGuardUntil) && _try < 400){
+      setTimeout(() => handler(payload, _try + 1), 150);
+      return;
+    }
+
+    _rtPending.push(payload);
+    if(_realtimeDebounce) clearTimeout(_realtimeDebounce);
+    _realtimeDebounce = setTimeout(flushPending, 50); // ⚡ 50 ms : regroupe les rafales (RDV + notifications)
+  };
+  window._rtInject = (p) => handler(p);   // utilisé par le filet de sécurité (sondage léger)
 
   tables.forEach(tbl => {
     chan = chan.on('postgres_changes', {event:'*', schema:'public', table: tbl}, handler);
@@ -8384,6 +8400,12 @@ function subscribeRealtime(){
       markSyncBadge(isConnected);
     }, delay);
     console.log('Realtime:', status);
+    // ⚡ Après une coupure, les événements manqués sont perdus : on resynchronise dès la reconnexion
+    if(status === 'SUBSCRIBED'){
+      if(_rtNeedResync){ _rtNeedResync = false; handler({ table: '__resync__', eventType: 'RESYNC' }); }
+    } else if(status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED'){
+      _rtNeedResync = true;
+    }
 
     if(status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED'){
       console.warn('Realtime déconnecté, reconnexion dans 3s…');
@@ -29800,6 +29822,39 @@ function snapshotApptsBrief(){
   return DB.appointments.map(a => `${a.id}:${a.status}:${a.date}:${a.time}:${a.updatedAt||''}`).sort();
 }
 
+/* ============================================================
+   🛟 FILET DE SÉCURITÉ (médecins / cliniques) — sondage ultra-léger toutes les 60 s
+   Si un événement realtime a été manqué (réseau mobile, onglet en veille…), on le rattrape :
+   1 requête de ≈ 0,6 Ko (les 8 dernières notifications) ; seules les NOUVELLES notifications
+   (et leur RDV) sont téléchargées. Remplace l'ancien rechargement complet toutes les 15 s
+   qui venait, sans que ce soit voulu, du heartbeat.
+   ============================================================ */
+const _notifSeen = new Set();
+const _proPollBaseline = Date.now() - 10 * 60 * 1000;
+let _proPollBusy = false;
+let _proPollTimer = null;
+function startProSafetyNet(){
+  if(_proPollTimer) return;
+  _proPollTimer = setInterval(async () => {
+    try{
+      if(document.visibilityState !== 'visible') return;
+      if(state.role !== 'doctor' && state.role !== 'clinic') return;
+      if(!_authMeta || typeof window._rtInject !== 'function') return;
+      if(_proPollBusy || _isApplyingRemote || _isPushing || Date.now() < _criticalGuardUntil) return;
+      _proPollBusy = true;
+      (DB.notifications || []).forEach(n => _notifSeen.add(String(n.id)));
+      const { data, error } = await sb.from('notifications').select('id,appt_id,date').order('date', { ascending: false }).limit(8);
+      if(error || !Array.isArray(data)) return;
+      const fresh = data.filter(r => !_notifSeen.has(String(r.id)) && r.date && new Date(r.date).getTime() >= _proPollBaseline);
+      data.forEach(r => _notifSeen.add(String(r.id)));
+      fresh.forEach(r => {
+        if(r.appt_id) window._rtInject({ table: 'appointments', eventType: 'UPDATE', new: { id: r.appt_id } });
+        window._rtInject({ table: 'notifications', eventType: 'INSERT', new: { id: r.id } });
+      });
+    }catch(e){} finally { _proPollBusy = false; }
+  }, 60000);
+}
+
 function startCriticalPolling(){
   if(_criticalPollTimer) clearInterval(_criticalPollTimer);
   
@@ -30604,6 +30659,7 @@ async function init(){
   subscribeRealtime();
   setupVisibilityResync();
   startCriticalPolling();
+  startProSafetyNet();
   setTimeout(() => { migrateLegacyPhotos().catch(()=>{}); }, 4000);   // ☁️ photos base64 → Storage
 
   // 🆕 Snapshot initial pour détecter les changements futurs
