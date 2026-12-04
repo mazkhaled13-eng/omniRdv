@@ -3499,7 +3499,7 @@ const DEFAULT_CLINIC_SERVICES = [
    🔐 ADMIN PROFILS — Constantes & Helpers
    ============================================================ */
 const ADMIN_VIEW_KEYS = [
-  'adash','adoctors','aclinics','aavailability','astats','arevenue',
+  'adash','adoctors','aclinics','aavailability','astats','arevenue','aaudit',
   'aappts','adossiers','amessages','alistes','ablocage','asettings'
 ];
 const ADMIN_VIEW_META = {
@@ -3509,6 +3509,7 @@ const ADMIN_VIEW_META = {
   aavailability:{ ico:'📡', label:'Disponibilité' },
   astats:       { ico:'📈', label:'Statistiques' },
   arevenue:     { ico:'💲', label:'Finance' },
+  aaudit:       { ico:'🔎', label:'Contrôle validations' },
   aappts:       { ico:'📅', label:'Rendez-vous' },
   adossiers:    { ico:'📁', label:'Dossiers patients' },
   amessages:    { ico:'✉️', label:'Messagerie' },
@@ -11389,6 +11390,7 @@ function adminNav(){
     ['aavailability','📡','Disponibilité', 'En ligne / Hors ligne'],
     ['astats','📈',t('astats'), 'Vue d\'ensemble'],
     ['arevenue','💲',t('arevenue'), 'Finances & commissions'],
+    ['aaudit','🔎','Contrôle validations', 'RDV non validés', _auditBadge()],
     ['aappts','📅',t('aappts'), pendingCount + ' en attente'],
     ['adossiers','📁',t('adossiers'), dossiersCount + ' dossier' + (dossiersCount>1?'s':'')],
     ['amessages','✉️',t('amessages'), unread > 0 ? unread + ' non lu' + (unread>1?'s':'') : 'Aucun message', unread],
@@ -11415,6 +11417,7 @@ function adminNav(){
 }
 function go(view){
   if(view === 'aavailability'){ refreshPresence().then(ch => { if(ch) render(); }).catch(()=>{}); }
+  if(view === 'aaudit'){ auditAutoRun(); }
   if(state.doctor && isSubscriptionType(state.doctor) && !isSubscriptionActive(state.doctor)){
     showSubscriptionExpiredModal();
     return;
@@ -11428,7 +11431,7 @@ function go(view){
       patientName:'',patientPhone:'',patientEmail:'',patientWilaya:'',patientPassword:'',motif:''};
   }
   const accountViews = ['ddash','dappts','dinternal','dclinics','dstats','drecette','ddepenses','dprof','dmessages','ddossier','dblocage',
-    'adash','adoctors','aclinics','astats','arevenue','aappts','alistes','asettings','amessages','adossiers','ablocage',
+    'adash','adoctors','aclinics','astats','arevenue','aaudit','aappts','alistes','asettings','amessages','adossiers','ablocage',
     'cdash','cdoctors','cservices','cprestations','cappts','cinternal','cdossier','cstats','crecette','cdepenses','cfacturation','cmessages','cprof','cblocage',
     'clinicView','clinicBook','clinicProfile'];
   if(accountViews.includes(view) && !state.doctor && !state.admin && !state.clinic){
@@ -19206,6 +19209,7 @@ function renderAdminView(){
     case 'adoctors': return viewAdminDoctors();
     case 'aclinics': return viewAdminClinics();
     case 'aavailability': return viewAdminAvailability();
+    case 'aaudit': return viewAdminAudit();
     case 'astats': return viewAdminStats();
     case 'arevenue': return viewAdminRevenue();
     case 'aappts': return viewAdminAppts();
@@ -20615,6 +20619,236 @@ function renderSearchStatsSection(){
     </div>
   `;
 }
+/* ============================================================
+   🔎 CONTRÔLE DES VALIDATIONS (admin)
+   Repère les RDV confirmés dont l'heure est passée mais jamais validés (commission non perçue),
+   et cherche des preuves que la consultation a bien eu lieu :
+     🔴 preuve forte : dossier médical du patient créé/modifié par le médecin autour du RDV
+     🟠 indice       : dossier consulté, ou médecin actif le jour même (autres RDV validés)
+     ⚪ aucun indice : oubli probable ou patient absent non déclaré
+   Données : fonction serveur admin_validation_audit (omnimed_audit.sql) ; à défaut, mode limité
+   sur les RDV déjà chargés dans l'application (sans preuves dossier).
+   ============================================================ */
+function _auditState(){
+  if(!state.audit) state.audit = { days:30, grace:24, loading:false, error:null, data:null, mode:null, open:{}, level:'all', ranAt:null, groups:[], summary:null };
+  return state.audit;
+}
+function _auditBadge(){ const A = state.audit; return (A && A.summary && A.summary.strong) ? A.summary.strong : 0; }
+function auditAutoRun(){ const A = _auditState(); if(!A.data && !A.loading && !A.error) runAudit(); }
+
+function auditRowLevel(r){
+  if((+r.ev_write || 0) > 0) return 'strong';
+  if((+r.ev_view || 0) > 0 || (+r.done_same_day || 0) > 0) return 'medium';
+  return 'weak';
+}
+function auditRowCommission(r){
+  const a = { doctorId: r.doctor_id, clinicId: r.clinic_id };
+  return (Number(apptCommission(a)) || 0) + (Number(apptClinicCommission(a)) || 0);
+}
+function _auditKeyOf(o){ return o.clinic_id ? 'c:' + o.clinic_id : 'd:' + o.doctor_id; }
+
+/* Mode limité : à partir des RDV déjà chargés (sans preuves issues des dossiers) */
+function auditLocal(from, to, grace){
+  const nowMs = Date.now();
+  const inRange = DB.appointments.filter(a => a.date >= from && a.date <= to && a.status !== 'deleted' && a.time);
+  const keyA = a => a.clinicId ? 'c:' + a.clinicId : 'd:' + a.doctorId;
+  const doneByDay = {}; const stats = {};
+  inRange.forEach(a => {
+    const k = keyA(a);
+    const st = stats[k] || (stats[k] = { doctor_id: a.clinicId ? null : (a.doctorId || null), clinic_id: a.clinicId || null, done:0, stale:0, cancelled:0 });
+    if(a.status === 'done'){ st.done++; doneByDay[k + '|' + a.date] = (doneByDay[k + '|' + a.date] || 0) + 1; }
+    else if(a.status === 'cancelled') st.cancelled++;
+  });
+  const rows = [];
+  inRange.forEach(a => {
+    if(a.status !== 'confirmed') return;
+    if(new Date(a.date + 'T' + a.time + ':00').getTime() >= nowMs - grace * 3600000) return;
+    const k = keyA(a); stats[k].stale++;
+    rows.push({ id:a.id, doctor_id:a.doctorId || null, clinic_id:a.clinicId || null, patient_name:a.patientName, patient_phone:a.patientPhone,
+      date:a.date, time:a.time, internal:!!a.internal, appt_type:a.apptType || null, services_total:a.servicesTotal || 0,
+      ev_write:0, ev_view:0, first_write:null, done_same_day: doneByDay[k + '|' + a.date] || 0 });
+  });
+  return { rows: rows, stats: Object.keys(stats).map(k => stats[k]) };
+}
+
+function auditBuild(data){
+  const groups = {};
+  const mk = (kind, id) => ({ key:(kind === 'clinic' ? 'c:' : 'd:') + id, kind:kind, id:id, done:0, stale:0, strong:0, medium:0, weak:0, comm:0, commStrong:0, rows:[] });
+  (data.stats || []).forEach(s => {
+    const kind = s.clinic_id ? 'clinic' : 'doctor'; const id = s.clinic_id || s.doctor_id; if(!id) return;
+    const g = groups[(kind === 'clinic' ? 'c:' : 'd:') + id] = mk(kind, id);
+    g.done = +s.done || 0;
+  });
+  (data.rows || []).forEach(r => {
+    const kind = r.clinic_id ? 'clinic' : 'doctor'; const id = r.clinic_id || r.doctor_id; if(!id) return;
+    const k = (kind === 'clinic' ? 'c:' : 'd:') + id;
+    const g = groups[k] || (groups[k] = mk(kind, id));
+    const lvl = auditRowLevel(r); const comm = auditRowCommission(r);
+    g.rows.push(Object.assign({}, r, { _lvl:lvl, _comm:comm }));
+    g.stale++; g[lvl]++; g.comm += comm; if(lvl === 'strong') g.commStrong += comm;
+  });
+  const order = { high:0, mid:1, low:2, ok:3 };
+  const list = Object.keys(groups).map(k => groups[k]).filter(g => g.stale > 0).map(g => {
+    const denom = g.done + g.stale;
+    g.rate = denom > 0 ? g.done / denom : null;
+    g.risk = 'low';
+    if(g.strong >= 3 || (g.strong >= 1 && g.rate !== null && g.rate < 0.5)) g.risk = 'high';
+    else if(g.strong >= 1 || g.medium >= 3 || (g.stale >= 5 && g.rate !== null && g.rate < 0.7)) g.risk = 'mid';
+    g.name = g.kind === 'clinic' ? ((clinicById(g.id) || {}).name || ('Clinique ' + g.id)) : ((docById(g.id) || {}).name || ('Médecin ' + g.id));
+    g.rows.sort((a, b) => (b.date + b.time).localeCompare(a.date + a.time));
+    return g;
+  }).sort((a, b) => (order[a.risk] - order[b.risk]) || (b.strong - a.strong) || (b.stale - a.stale));
+  const sum = { stale:0, strong:0, medium:0, comm:0, commStrong:0, parties:list.length, high:0 };
+  list.forEach(g => { sum.stale += g.stale; sum.strong += g.strong; sum.medium += g.medium; sum.comm += g.comm; sum.commStrong += g.commStrong; if(g.risk === 'high') sum.high++; });
+  return { groups:list, summary:sum };
+}
+
+async function runAudit(){
+  const A = _auditState();
+  if(A.loading) return;
+  A.loading = true; A.error = null; render();
+  const from = dateOffset(-A.days), to = todayISO();
+  try{
+    const { data, error } = await sb.rpc('admin_validation_audit', { p_from: from, p_to: to, p_grace_hours: A.grace });
+    if(error){
+      if(error.code === 'PGRST202' || error.code === '42883' || /could not find the function|does not exist/i.test(error.message || '')){
+        A.mode = 'local'; A.data = auditLocal(from, to, A.grace);
+      }else{
+        A.error = (error.message || 'Erreur') + (error.code === '42501' ? ' — accès réservé à l\'administrateur.' : '');
+        A.data = null;
+      }
+    }else{
+      A.mode = 'server';
+      A.data = { rows: (data && data.rows) || [], stats: (data && data.stats) || [] };
+    }
+  }catch(e){
+    A.mode = 'local'; A.data = auditLocal(from, to, A.grace);
+  }
+  if(A.data){ const b = auditBuild(A.data); A.groups = b.groups; A.summary = b.summary; A.ranAt = Date.now(); }
+  A.loading = false; render();
+}
+
+function auditRemind(key){
+  if(!_adminWriteGuard('aaudit')) return;
+  const g = (_auditState().groups || []).find(x => x.key === key); if(!g) return;
+  const title = 'Rendez-vous à valider';
+  const msg = `Vous avez ${g.stale} rendez-vous passés non validés. Merci de les régulariser (valider ou annuler).`;
+  if(g.kind === 'clinic') pushClinicNotif(title, msg, g.id, null); else pushNotif('doctor', title, msg, g.id, null);
+  toast('🔔 Rappel envoyé à ' + g.name, 'success');
+}
+function auditExportCSV(key){
+  const A = _auditState();
+  const gs = key ? (A.groups || []).filter(g => g.key === key) : (A.groups || []);
+  const lbl = { strong:'Preuve forte', medium:'Indice', weak:'Aucun indice' };
+  const rows = [['Responsable','Type','Date','Heure','Patient','Téléphone','RDV interne','Niveau','Détail','Commission estimée (DA)']];
+  gs.forEach(g => g.rows.forEach(r => rows.push([g.name, g.kind === 'clinic' ? 'Clinique' : 'Médecin', r.date, r.time, r.patient_name, r.patient_phone, r.internal ? 'Oui' : 'Non', lbl[r._lvl], auditEvidenceText(r), r._comm])));
+  exportCSV(rows, 'controle_validations_' + todayISO() + '.csv');
+}
+function auditEvidenceText(r){
+  if(r._lvl === 'strong') return 'Dossier créé/modifié' + (r.first_write ? ' le ' + String(r.first_write).slice(0, 16).replace('T', ' ') : '');
+  const parts = [];
+  if((+r.ev_view || 0) > 0) parts.push('dossier consulté');
+  if((+r.done_same_day || 0) > 0) parts.push('actif ce jour (' + r.done_same_day + ' RDV validé' + (r.done_same_day > 1 ? 's' : '') + ')');
+  return parts.length ? parts.join(' · ') : 'Aucun indice';
+}
+
+function viewAdminAudit(){
+  const A = _auditState();
+  const riskTag = { high:['danger','🔴 Élevé'], mid:['warn','🟠 À surveiller'], low:['muted','🟢 Faible'] };
+  const lvlTag = { strong:['danger','🔴 Preuve forte'], medium:['warn','🟠 Indice'], weak:['muted','⚪ Aucun indice'] };
+  const sel = (v, cur) => v === cur ? 'selected' : '';
+  const groups = (A.groups || []).filter(g => A.level === 'all' || g.risk === A.level);
+  const sm = A.summary;
+  const pct = r => r === null ? '—' : Math.round(r * 100) + ' %';
+
+  const controls = `
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+      <div><div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px">Période analysée</div>
+        <select class="select" onchange="_auditState().days=parseInt(this.value,10)">
+          <option value="7" ${sel(7,A.days)}>7 derniers jours</option>
+          <option value="30" ${sel(30,A.days)}>30 derniers jours</option>
+          <option value="90" ${sel(90,A.days)}>90 derniers jours</option>
+        </select></div>
+      <div><div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px">Non validé depuis plus de</div>
+        <select class="select" onchange="_auditState().grace=parseInt(this.value,10)">
+          <option value="24" ${sel(24,A.grace)}>24 heures</option>
+          <option value="48" ${sel(48,A.grace)}>48 heures</option>
+          <option value="72" ${sel(72,A.grace)}>72 heures</option>
+        </select></div>
+      <button class="pill-btn" onclick="runAudit()" ${A.loading ? 'disabled' : ''}>${A.loading ? '⏳ Analyse…' : '🔄 Analyser'}</button>
+      ${A.groups && A.groups.length ? `<button class="pill-btn" onclick="auditExportCSV()">📤 Exporter CSV</button>` : ''}
+    </div>`;
+
+  const banner = A.mode === 'local' ? `
+    <div class="card" style="margin-bottom:12px;border-left:4px solid var(--warn)">
+      <div style="font-weight:700">⚠️ Mode limité</div>
+      <div style="font-size:12.5px;margin-top:4px">Analyse faite sur les RDV déjà chargés dans l'application, sans preuves issues des dossiers médicaux. Exécutez <code>omnimed_audit.sql</code> dans Supabase pour activer la détection complète (preuves fortes, historique complet).</div>
+    </div>` : '';
+
+  const kpi = (ico, val, lbl, color) => `<div class="card" style="padding:12px;border-top:3px solid ${color};margin:0"><div style="font-size:20px;font-weight:800">${val}</div><div style="font-size:11.5px;color:var(--text-muted)">${ico} ${lbl}</div></div>`;
+  const kpis = sm ? `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px">
+      ${kpi('📋', sm.stale, 'RDV non validés', 'var(--accent-primary)')}
+      ${kpi('🔴', sm.strong, 'preuves fortes', 'var(--danger)')}
+      ${kpi('🧑‍⚕️', sm.parties, 'médecins / cliniques concernés', '#8b5cf6')}
+      ${kpi('💸', fmtDA(sm.commStrong), 'manque à gagner probable', '#d97706')}
+      ${kpi('💰', fmtDA(sm.comm), 'manque à gagner maximum', '#6b7280')}
+    </div>` : '';
+
+  const filters = (A.groups && A.groups.length) ? `
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+      ${[['all','Tous'],['high','🔴 Élevé'],['mid','🟠 À surveiller'],['low','🟢 Faible']].map(([k,l]) => `<button class="pill-btn ${A.level === k ? 'active' : ''}" style="${A.level === k ? 'background:var(--accent-primary);color:#fff' : ''}" onclick="_auditState().level='${k}';render()">${l}</button>`).join('')}
+    </div>` : '';
+
+  const cards = groups.map(g => {
+    const [rc, rl] = riskTag[g.risk];
+    const doc = g.kind === 'doctor' ? docById(g.id) : null;
+    const billing = doc ? getSubscriptionTypeLabel(doc) : '';
+    return `
+      <details class="card" style="margin-bottom:10px" ${A.open[g.key] ? 'open' : ''} ontoggle="_auditState().open['${esc(g.key)}']=this.open">
+        <summary style="cursor:pointer;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span class="tag ${rc}">${rl}</span>
+          <strong>${g.kind === 'clinic' ? '🏥' : '🧑‍⚕️'} ${esc(g.name)}</strong>
+          ${billing ? `<span class="tag muted">${esc(billing)}</span>` : ''}
+          <span style="font-size:12.5px;color:var(--text-muted)">${g.stale} non validé${g.stale > 1 ? 's' : ''} · ${g.done} validé${g.done > 1 ? 's' : ''} · taux ${pct(g.rate)} · 🔴 ${g.strong} · 🟠 ${g.medium} · ≈ ${fmtDA(g.comm)}</span>
+        </summary>
+        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="pill-btn" onclick="auditRemind('${esc(g.key)}')">🔔 Rappeler de valider</button>
+          <button class="pill-btn" onclick="auditExportCSV('${esc(g.key)}')">📤 CSV</button>
+        </div>
+        <div style="overflow-x:auto;margin-top:10px">
+          <table class="al-table">
+            <thead><tr><th>Date</th><th>Patient</th><th>Type</th><th>Preuve</th><th>Commission</th></tr></thead>
+            <tbody>
+              ${g.rows.map(r => { const [lc, ll] = lvlTag[r._lvl]; return `<tr>
+                <td style="white-space:nowrap">${fmtDateFR(r.date)} ${esc(r.time)}</td>
+                <td>${esc(r.patient_name || '—')}<div style="font-size:10.5px;color:var(--text-muted)">${esc(r.patient_phone || '')}</div></td>
+                <td>${r.internal ? '<span class="tag internal">Interne</span>' : '<span class="tag muted">En ligne</span>'}</td>
+                <td><span class="tag ${lc}">${ll}</span><div style="font-size:11px;color:var(--text-muted);margin-top:2px">${esc(auditEvidenceText(r))}</div></td>
+                <td style="white-space:nowrap">${fmtDA(r._comm)}</td>
+              </tr>`; }).join('')}
+            </tbody>
+          </table>
+        </div>
+      </details>`;
+  }).join('');
+
+  const body = A.loading ? `<div class="empty" style="padding:30px">⏳ Analyse en cours…</div>`
+    : A.error ? `<div class="card" style="border-left:4px solid var(--danger)"><div style="font-weight:700">Erreur</div><div style="font-size:12.5px;margin-top:4px">${esc(A.error)}</div></div>`
+    : !A.data ? `<div class="empty" style="padding:30px">Lancez l'analyse pour détecter les rendez-vous non validés.</div>`
+    : (!groups.length ? `<div class="empty" style="padding:30px">✅ Aucun rendez-vous non validé suspect sur cette période${A.level !== 'all' ? ' pour ce niveau' : ''}.</div>` : cards);
+
+  return `
+    <div class="card" style="margin-bottom:12px">
+      <div class="card-title" style="font-size:16px">🔎 Contrôle des validations</div>
+      <div class="card-sub" style="margin-bottom:12px">Repère les rendez-vous confirmés dont l'heure est passée mais jamais validés (commission non perçue) et cherche des preuves que la consultation a eu lieu : 🔴 dossier médical créé ou modifié par le médecin, 🟠 dossier consulté ou médecin actif le jour même.</div>
+      ${controls}
+      ${A.ranAt ? `<div style="font-size:11px;color:var(--text-muted);margin-top:8px">Dernière analyse : ${new Date(A.ranAt).toLocaleString('fr-FR')}</div>` : ''}
+    </div>
+    ${banner}${kpis}${filters}${body}
+    <div style="font-size:11.5px;color:var(--text-muted);margin-top:8px">Un indice n'est pas une preuve de fraude : un RDV peut rester non validé par oubli, ou parce que le patient ne s'est pas présenté. Seul un dossier créé ou modifié autour de l'heure du RDV constitue une preuve forte.</div>`;
+}
+
 function viewAdminAvailability() {
   const now = Date.now();
   const ONLINE_THRESHOLD = 60 * 1000;
